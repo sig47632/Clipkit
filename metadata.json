@@ -1,0 +1,6 @@
+{
+  "name": "ClipperKit",
+  "description": "Temukan momen menarik dari video YouTube dengan Gemini API (BYOK), simpan kunci terenkripsi, dan potong video lokal menjadi klip 9:16 siap unggah.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

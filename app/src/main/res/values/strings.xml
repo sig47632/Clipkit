@@ -1,0 +1,88 @@
+<resources>
+    <string name="app_name">ClipperKit</string>
+    <string name="nav_discover">Cari</string>
+    <string name="nav_studio">Studio</string>
+    <string name="nav_history">Riwayat</string>
+    <string name="nav_settings">Kunci</string>
+
+    <string name="hero_badge">BYOK • GEMINI API</string>
+    <string name="hero_title">Ubah Video Panjang Jadi Klip Viral</string>
+    <string name="hero_subtitle">Cari momen terbaik dari YouTube, salin caption siap unggah, lalu potong ke 9:16 langsung di HP.</string>
+
+    <string name="key_locked_banner_title">API Key belum diverifikasi</string>
+    <string name="key_locked_banner_body">Masukkan &amp; periksa API key Gemini milikmu di tab Kunci untuk membuka tombol Cari Momen.</string>
+    <string name="key_ready_banner_title">API Key aktif &amp; terenkripsi</string>
+    <string name="btn_open_key_tab">Atur Kunci</string>
+
+    <string name="label_youtube_url">Link Video YouTube Publik</string>
+    <string name="placeholder_youtube_url">https://www.youtube.com/watch?v=…</string>
+    <string name="label_clip_style">Gaya Momen</string>
+    <string name="label_clip_duration">Durasi Klip</string>
+    <string name="label_selected_model">Model Gemini</string>
+    <string name="btn_find_moments">Cari Momen</string>
+    <string name="btn_find_moments_locked">Terkunci — Verifikasi Key</string>
+    <string name="btn_analyzing">AI sedang menonton video…</string>
+    <string name="btn_paste">Tempel</string>
+    <string name="btn_clear">Bersihkan</string>
+
+    <string name="style_funny">Lucu</string>
+    <string name="style_emotional">Emosional</string>
+    <string name="style_controversial">Kontroversial</string>
+    <string name="style_educational">Edukatif</string>
+
+    <string name="empty_moments_title">Siap berburu momen viral?</string>
+    <string name="empty_moments_subtitle">Tempel link YouTube publik, pilih gaya &amp; durasi, lalu biarkan Gemini menandai bagian paling kuat.</string>
+    <string name="results_heading">Hasil Momen (Urut Skor Tertinggi)</string>
+    <string name="btn_copy_caption">Salin Caption</string>
+    <string name="btn_open_youtube">Buka di Waktu</string>
+    <string name="btn_send_to_studio">Potong 9:16</string>
+    <string name="toast_caption_copied">Caption &amp; hashtag disalin!</string>
+    <string name="label_reason">Alasan menarik</string>
+    <string name="label_score_format">Skor %1$d/10</string>
+
+    <string name="studio_title">Studio Potong 9:16</string>
+    <string name="studio_subtitle">Pilih file video lokal dari HP, tentukan waktu mulai &amp; selesai, lalu ekspor ke galeri dalam format vertikal 9:16.</string>
+    <string name="btn_pick_video">Pilih Video dari HP</string>
+    <string name="btn_change_video">Ganti Video</string>
+    <string name="btn_export_clip">Simpan Klip 9:16 ke Galeri</string>
+    <string name="btn_cancel_export">Batalkan</string>
+    <string name="label_start_time">Mulai</string>
+    <string name="label_end_time">Selesai</string>
+    <string name="label_active_moment">Momen Aktif dari Hasil AI</string>
+    <string name="label_preview_916">Pratinjau Bingkai 9:16 (Center Crop)</string>
+    <string name="label_exporting">Memotong &amp; mengubah ke 9:16…</string>
+    <string name="label_export_success">Klip 9:16 berhasil disimpan ke Galeri (Movies/ClipperKit)!</string>
+    <string name="btn_share_clip">Bagikan</string>
+    <string name="btn_play_clip">Putar Klip</string>
+
+    <string name="history_title">Riwayat Analisis</string>
+    <string name="history_empty_title">Belum ada riwayat tersimpan</string>
+    <string name="history_empty_subtitle">Setiap hasil pencarian momen akan disimpan lokal di HP agar mudah dibuka ulang.</string>
+    <string name="btn_delete_history">Hapus Semua</string>
+
+    <string name="settings_title">Kunci API &amp; Pengaturan</string>
+    <string name="settings_key_card_title">API Key Gemini (Milik Sendiri)</string>
+    <string name="settings_key_desc">Disimpan terenkripsi menggunakan Android Keystore (AES-256-GCM) di perangkat ini. Tidak ditanam di kode dan tidak dicadangkan ke cloud.</string>
+    <string name="label_api_key">Masukkan API Key Gemini</string>
+    <string name="placeholder_api_key">AIza…</string>
+    <string name="btn_verify_save_key">Periksa &amp; Simpan Key</string>
+    <string name="btn_refresh_models">Muat Ulang Model</string>
+    <string name="btn_delete_key">Hapus Key</string>
+    <string name="dialog_delete_key_title">Hapus API Key?</string>
+    <string name="dialog_delete_key_body">Key terenkripsi akan dihapus permanen dari HP ini dan tombol Cari Momen akan dikunci kembali.</string>
+    <string name="btn_confirm_delete">Hapus</string>
+    <string name="btn_cancel">Batal</string>
+    <string name="settings_model_title">Pilih Model dari API</string>
+    <string name="settings_model_desc">Daftar model diambil langsung dari endpoint Gemini API — tidak ada nama model yang ditanam tetap di aplikasi.</string>
+    <string name="settings_theme_title">Tampilan Aplikasi</string>
+    <string name="theme_system">Sistem</string>
+    <string name="theme_light">Terang</string>
+    <string name="theme_dark">Gelap</string>
+    <string name="settings_privacy_note">Catatan: Video YouTube harus bersifat publik. Proses pemotongan 9:16 menggunakan file video lokal yang dipilih dari HP.</string>
+
+    <string name="cd_hero_banner">Ilustrasi ClipperKit ungu dan kuning</string>
+    <string name="cd_empty_moments">Ilustrasi belum ada momen ditemukan</string>
+    <string name="cd_toggle_key_visibility">Tampilkan atau sembunyikan API key</string>
+    <string name="cd_delete_item">Hapus riwayat ini</string>
+    <string name="cd_open_video">Buka video di YouTube</string>
+</resources>
