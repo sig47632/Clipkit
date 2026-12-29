@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,6 +29,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SettingsBrightness
@@ -36,6 +39,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -61,8 +66,13 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.model.AiProvider
 import com.example.data.model.GeminiModelInfo
+import com.example.data.model.KeySlot
+import com.example.data.model.LimitEvent
 import com.example.ui.components.KeyStatusBadge
+import com.example.ui.components.LimitDiagnosticsCard
+import com.example.ui.components.QuotaAndCacheSettingsCard
 import com.example.ui.theme.BrandDeepPurple
 import com.example.ui.theme.BrandGoldYellow
 import com.example.ui.theme.BrandSuccessGreen
@@ -70,15 +80,30 @@ import com.example.ui.theme.ThemeMode
 import com.example.viewmodel.ClipperUiState
 import com.example.viewmodel.KeyStatus
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     uiState: ClipperUiState,
     themeMode: ThemeMode,
+    limitEvents: List<LimitEvent>,
+    onSelectProvider: (AiProvider) -> Unit,
+    onSelectKeySlot: (KeySlot) -> Unit,
     onKeyDraftChange: (String) -> Unit,
     onVerifySaveKey: () -> Unit,
+    onTestConnection: () -> Unit,
     onRefreshModels: () -> Unit,
     onDeleteKey: () -> Unit,
     onSelectModel: (String) -> Unit,
+    onCustomModelDraftChange: (String) -> Unit,
+    onApplyCustomModel: () -> Unit,
+    onToggleFreeModelsOnly: (Boolean) -> Unit,
+    onBaseUrlDraftChange: (String) -> Unit,
+    onSaveBaseUrl: () -> Unit,
+    onDailyLimitChange: (Int) -> Unit,
+    onCooldownChange: (Int) -> Unit,
+    onResetQuota: () -> Unit,
+    onClearCache: () -> Unit,
+    onClearLimitEvents: () -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -88,8 +113,10 @@ fun SettingsScreen(
     if (showDeleteDialog) {
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
-            title = { Text(stringResource(R.string.dialog_delete_key_title)) },
-            text = { Text(stringResource(R.string.dialog_delete_key_body)) },
+            title = { Text("Hapus ${uiState.activeKeySlot.label}?") },
+            text = {
+                Text("${uiState.activeKeySlot.label} untuk ${uiState.activeProvider.displayName} akan dihapus permanen dari penyimpanan terenkripsi di HP.")
+            },
             confirmButton = {
                 Button(
                     onClick = {
@@ -119,7 +146,7 @@ fun SettingsScreen(
             .testTag("settings_screen"),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
             Row(
@@ -131,14 +158,90 @@ fun SettingsScreen(
             ) {
                 Text(
                     text = stringResource(R.string.settings_title),
-                    style = MaterialTheme.typography.headlineMedium,
+                    style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 KeyStatusBadge(keyStatus = uiState.keyStatus)
             }
         }
 
-        // Encrypted API Key Card
+        // Quick Provider Free Tier Switcher
+        item {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 680.dp),
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 1.dp,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Provider AI & Preset Gratis",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        )
+                        Surface(
+                            color = BrandGoldYellow,
+                            shape = RoundedCornerShape(50.dp),
+                        ) {
+                            Text(
+                                text = "Free Tier",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = BrandDeepPurple,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AiProvider.entries.forEach { provider ->
+                            val selected = uiState.activeProvider == provider
+                            val savedCount = uiState.slotSummaries.count { it.provider == provider && it.hasKey }
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSelectProvider(provider) },
+                                label = {
+                                    Text(
+                                        text = if (savedCount > 0) "${provider.displayName} ($savedCount)" else provider.displayName,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    selectedBorderColor = BrandGoldYellow,
+                                    selectedBorderWidth = 1.5.dp,
+                                ),
+                                modifier = Modifier.testTag("provider_chip_${provider.id}"),
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = uiState.activeProvider.tierNote,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        // Encrypted Multi-Key Slot Card (Key Utama & Key Cadangan)
         item {
             Surface(
                 modifier = Modifier
@@ -159,8 +262,8 @@ fun SettingsScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(40.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(MaterialTheme.colorScheme.primaryContainer),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -172,37 +275,71 @@ fun SettingsScreen(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = stringResource(R.string.settings_key_card_title),
+                                text = "Slot API Key (${uiState.activeProvider.displayName})",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = MaterialTheme.colorScheme.onSurface,
                             )
-                            if (uiState.hasStoredKey && uiState.maskedKeyPreview != null) {
-                                Text(
-                                    text = "Tersimpan terenkripsi: ${uiState.maskedKeyPreview}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = BrandSuccessGreen,
-                                )
+                            Text(
+                                text = "Terenkripsi Android Keystore (AES-256-GCM)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    // Primary vs Backup slot switcher
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        KeySlot.entries.forEach { slot ->
+                            val selected = uiState.activeKeySlot == slot
+                            val summary = uiState.slotSummaries.firstOrNull {
+                                it.provider == uiState.activeProvider && it.slot == slot
+                            }
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(58.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onSelectKeySlot(slot) }
+                                    .testTag("key_slot_${slot.id}"),
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) BrandGoldYellow else MaterialTheme.colorScheme.outlineVariant,
+                                ),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    Text(
+                                        text = slot.label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = summary?.maskedPreview ?: "Belum diisi",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (summary?.hasKey == true) BrandSuccessGreen
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
 
-                    Text(
-                        text = stringResource(R.string.settings_key_desc),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-
                     OutlinedTextField(
                         value = uiState.keyInputDraft,
                         onValueChange = onKeyDraftChange,
-                        label = { Text(stringResource(R.string.label_api_key)) },
-                        placeholder = { Text(stringResource(R.string.placeholder_api_key)) },
+                        label = { Text("${uiState.activeKeySlot.label} — ${uiState.activeProvider.shortName}") },
+                        placeholder = { Text(uiState.activeProvider.keyPlaceholder) },
                         leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.Key,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
+                            Icon(Icons.Rounded.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         },
                         trailingIcon = {
                             IconButton(onClick = { showKeyPlain = !showKeyPlain }) {
@@ -268,62 +405,194 @@ fun SettingsScreen(
                             Spacer(Modifier.width(8.dp))
                             Text("Memeriksa API Key…")
                         } else {
-                            Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
+                            Icon(Icons.Rounded.CheckCircle, null, Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text(stringResource(R.string.btn_verify_save_key))
+                            Text("Periksa & Simpan ${uiState.activeKeySlot.shortLabel}")
                         }
                     }
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        OutlinedButton(
+                            onClick = onTestConnection,
+                            enabled = !uiState.isTestingConnection && (uiState.hasStoredKey || uiState.keyInputDraft.isNotBlank()),
+                            modifier = Modifier.testTag("test_connection_button"),
+                        ) {
+                            if (uiState.isTestingConnection) {
+                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Rounded.NetworkCheck, null, Modifier.size(16.dp))
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text("Test Koneksi")
+                        }
+
                         OutlinedButton(
                             onClick = onRefreshModels,
                             enabled = uiState.hasStoredKey && !uiState.isLoadingModels,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("refresh_models_button"),
+                            modifier = Modifier.testTag("refresh_models_button"),
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
+                            Icon(Icons.Rounded.Refresh, null, Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(stringResource(R.string.btn_refresh_models))
+                            Text("Muat Model")
                         }
 
                         OutlinedButton(
                             onClick = { showDeleteDialog = true },
                             enabled = uiState.hasStoredKey,
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = MaterialTheme.colorScheme.error,
-                            ),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                             border = BorderStroke(
                                 1.dp,
                                 if (uiState.hasStoredKey) MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
                                 else MaterialTheme.colorScheme.outlineVariant,
                             ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("delete_key_button"),
+                            modifier = Modifier.testTag("delete_key_button"),
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
+                            Icon(Icons.Rounded.DeleteOutline, null, Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(stringResource(R.string.btn_delete_key))
+                            Text("Hapus Key")
                         }
                     }
                 }
             }
+        }
+
+        // Quota Guard, Rate Limiter, Base URL & Cache Card
+        item {
+            QuotaAndCacheSettingsCard(
+                config = uiState.activeConfig,
+                quotaStatus = uiState.quotaStatus,
+                baseUrlDraft = uiState.baseUrlDraft,
+                cacheEntryCount = uiState.cacheEntryCount,
+                cooldownRemainingSeconds = uiState.cooldownRemainingSeconds,
+                onBaseUrlChange = onBaseUrlDraftChange,
+                onSaveBaseUrl = onSaveBaseUrl,
+                onDailyLimitChange = onDailyLimitChange,
+                onCooldownChange = onCooldownChange,
+                onResetQuota = onResetQuota,
+                onClearCache = onClearCache,
+                modifier = Modifier.widthIn(max = 680.dp),
+            )
+        }
+
+        // Model Picker + Free/Lightweight Filter + Custom Model ID
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 680.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(Icons.Rounded.Memory, null, tint = MaterialTheme.colorScheme.primary)
+                        Text(
+                            text = "Pilih Model AI",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        )
+                    }
+                    FilterChip(
+                        selected = uiState.activeConfig.freeModelsOnly,
+                        onClick = { onToggleFreeModelsOnly(!uiState.activeConfig.freeModelsOnly) },
+                        label = { Text("Gratis / Ringan") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = BrandGoldYellow,
+                            selectedLabelColor = BrandDeepPurple,
+                        ),
+                        modifier = Modifier.testTag("filter_free_models_chip"),
+                    )
+                }
+
+                // Custom Model ID input
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = uiState.customModelDraft,
+                        onValueChange = onCustomModelDraftChange,
+                        label = { Text("Custom Model ID (opsional)") },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("custom_model_input"),
+                    )
+                    Button(
+                        onClick = onApplyCustomModel,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                        modifier = Modifier.testTag("apply_custom_model_button"),
+                    ) {
+                        Text("Pakai")
+                    }
+                }
+            }
+        }
+
+        if (uiState.isLoadingModels) {
+            item {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator()
+                }
+            }
+        } else if (uiState.filteredModels.isEmpty()) {
+            item {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 680.dp),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                ) {
+                    Text(
+                        text = if (uiState.availableModels.isEmpty()) {
+                            "Belum ada daftar model. Verifikasi API key di atas untuk mengambil model langsung dari server ${uiState.activeProvider.displayName}."
+                        } else {
+                            "Tidak ada model berlabel Gratis/Ringan di filter ini. Matikan filter atau isi Custom Model ID."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
+            }
+        } else {
+            items(
+                items = uiState.filteredModels.take(35),
+                key = { "${it.provider.id}_${it.id}" },
+            ) { model ->
+                ModelOptionRow(
+                    model = model,
+                    selected = model.id == uiState.selectedModelId,
+                    onClick = { onSelectModel(model.id) },
+                    modifier = Modifier.widthIn(max = 680.dp),
+                )
+            }
+        }
+
+        // Diagnostics & Limit Event History Card
+        item {
+            LimitDiagnosticsCard(
+                events = limitEvents,
+                onClearEvents = onClearLimitEvents,
+                modifier = Modifier.widthIn(max = 680.dp),
+            )
         }
 
         // Theme Mode Card
@@ -339,14 +608,12 @@ fun SettingsScreen(
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
                         text = stringResource(R.string.settings_theme_title),
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.onSurface,
                     )
-
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -361,7 +628,7 @@ fun SettingsScreen(
                             Surface(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(52.dp)
+                                    .height(50.dp)
                                     .clip(RoundedCornerShape(12.dp))
                                     .clickable { onSelectTheme(mode) }
                                     .testTag("theme_option_${mode.name.lowercase()}"),
@@ -369,8 +636,8 @@ fun SettingsScreen(
                                 color = if (selected) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.surfaceContainerLow,
                                 border = BorderStroke(
-                                    width = if (selected) 1.5.dp else 1.dp,
-                                    color = if (selected) BrandGoldYellow else MaterialTheme.colorScheme.outlineVariant,
+                                    if (selected) 1.5.dp else 1.dp,
+                                    if (selected) BrandGoldYellow else MaterialTheme.colorScheme.outlineVariant,
                                 ),
                             ) {
                                 Row(
@@ -394,108 +661,6 @@ fun SettingsScreen(
                             }
                         }
                     }
-                }
-            }
-        }
-
-        // Dynamic Model List Card Header
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 680.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Memory,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
-                    Text(
-                        text = stringResource(R.string.settings_model_title),
-                        style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
-                }
-                Text(
-                    text = stringResource(R.string.settings_model_desc),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-
-        if (uiState.isLoadingModels) {
-            item {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 20.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator()
-                }
-            }
-        } else if (uiState.availableModels.isEmpty()) {
-            item {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .widthIn(max = 680.dp),
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                ) {
-                    Text(
-                        text = "Belum ada daftar model. Verifikasi API key Gemini di atas untuk mengambil model langsung dari server Google.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp),
-                    )
-                }
-            }
-        } else {
-            items(
-                items = uiState.availableModels,
-                key = { it.id },
-            ) { model ->
-                ModelOptionRow(
-                    model = model,
-                    selected = model.id == uiState.selectedModelId,
-                    onClick = { onSelectModel(model.id) },
-                    modifier = Modifier.widthIn(max = 680.dp),
-                )
-            }
-        }
-
-        // Privacy note
-        item {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 680.dp),
-                shape = MaterialTheme.shapes.medium,
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
-            ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Info,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Text(
-                        text = stringResource(R.string.settings_privacy_note),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
                 }
             }
         }
@@ -544,13 +709,13 @@ private fun ModelOptionRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (model.recommendedForVideo) {
+                    if (model.isFreeTier) {
                         Surface(
                             color = BrandGoldYellow,
                             shape = RoundedCornerShape(50.dp),
                         ) {
                             Text(
-                                text = "Video",
+                                text = "Gratis/Ringan",
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                 color = BrandDeepPurple,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
@@ -565,20 +730,7 @@ private fun ModelOptionRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (model.inputTokenLimit > 0) {
-                    Text(
-                        text = "Batas input: ${formatTokens(model.inputTokenLimit)} token",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
             }
         }
     }
-}
-
-private fun formatTokens(count: Int): String = when {
-    count >= 1_000_000 -> "${count / 1_000_000}M"
-    count >= 1_000 -> "${count / 1_000}K"
-    else -> count.toString()
 }

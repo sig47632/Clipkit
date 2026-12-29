@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Key
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -73,9 +75,13 @@ import com.example.R
 import com.example.data.model.ClipMoment
 import com.example.data.model.ClipStyle
 import com.example.data.util.YouTubeUrlParser
+import com.example.ui.components.CacheHitPill
+import com.example.ui.components.CooldownCountdownPill
 import com.example.ui.components.ErrorAlertBanner
-import com.example.ui.components.KeyStatusBadge
+import com.example.ui.components.HardWarningConfirmDialog
+import com.example.ui.components.LimitRecoveryCard
 import com.example.ui.components.MomentCard
+import com.example.ui.components.QuotaWarningBanner
 import com.example.ui.theme.BrandDeepPurple
 import com.example.ui.theme.BrandGoldYellow
 import com.example.viewmodel.ClipperUiState
@@ -90,6 +96,10 @@ fun DiscoverScreen(
     onStyleSelect: (ClipStyle) -> Unit,
     onDurationChange: (Int) -> Unit,
     onFindMoments: () -> Unit,
+    onConfirmHardWarning: () -> Unit,
+    onDismissHardWarning: () -> Unit,
+    onSwitchBackupKey: () -> Unit,
+    onSwitchAlternateProvider: () -> Unit,
     onOpenKeySettings: () -> Unit,
     onCutInStudio: (ClipMoment) -> Unit,
     onShowMessage: (String) -> Unit,
@@ -97,13 +107,22 @@ fun DiscoverScreen(
 ) {
     val context = LocalContext.current
 
+    if (uiState.showHardWarningDialog) {
+        HardWarningConfirmDialog(
+            provider = uiState.activeProvider,
+            quotaStatus = uiState.quotaStatus,
+            onConfirm = onConfirmHardWarning,
+            onDismiss = onDismissHardWarning,
+        )
+    }
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
             .testTag("discover_screen"),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         // Brand Hero Header
         item {
@@ -112,11 +131,70 @@ fun DiscoverScreen(
                     .fillMaxWidth()
                     .widthIn(max = 680.dp),
             ) {
-                HeroBannerCard(keyStatus = uiState.keyStatus)
+                HeroBannerCard(
+                    providerName = uiState.activeProvider.displayName,
+                    keyStatus = uiState.keyStatus,
+                )
             }
         }
 
-        // Key Gate Banner (locks Find Moments until key verified)
+        // Compact Provider + Slot + Daily Quota + Cooldown strip
+        item {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 680.dp)
+                    .clip(MaterialTheme.shapes.medium)
+                    .clickable(onClick = onOpenKeySettings)
+                    .testTag("provider_quota_strip"),
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                FlowRow(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(50.dp),
+                    ) {
+                        Text(
+                            text = "${uiState.activeProvider.displayName} • ${uiState.activeKeySlot.shortLabel}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(50.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Text(
+                            text = "Kuota hari ini: ${uiState.quotaStatus.usedToday} / ${uiState.quotaStatus.safeLimit}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                    CooldownCountdownPill(remainingSeconds = uiState.cooldownRemainingSeconds)
+                }
+            }
+        }
+
+        // Proactive Quota Warning Banner (70% yellow / 90% orange / 100% red)
+        item {
+            QuotaWarningBanner(
+                provider = uiState.activeProvider,
+                quotaStatus = uiState.quotaStatus,
+                onManageQuota = onOpenKeySettings,
+                modifier = Modifier.widthIn(max = 680.dp),
+            )
+        }
+
+        // Key Gate Banner
         if (!uiState.isSearchUnlocked) {
             item {
                 Surface(
@@ -129,13 +207,13 @@ fun DiscoverScreen(
                     border = BorderStroke(1.5.dp, BrandGoldYellow),
                 ) {
                     Row(
-                        modifier = Modifier.padding(16.dp),
+                        modifier = Modifier.padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(44.dp)
+                                .size(42.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(BrandDeepPurple),
                             contentAlignment = Alignment.Center,
@@ -144,17 +222,17 @@ fun DiscoverScreen(
                                 imageVector = Icons.Rounded.Key,
                                 contentDescription = null,
                                 tint = BrandGoldYellow,
-                                modifier = Modifier.size(22.dp),
+                                modifier = Modifier.size(21.dp),
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = stringResource(R.string.key_locked_banner_title),
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                text = "API Key ${uiState.activeProvider.shortName} belum aktif",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
                             Text(
-                                text = stringResource(R.string.key_locked_banner_body),
+                                text = "Atur & verifikasi Key Utama/Cadangan di tab Kunci untuk membuka Cari Momen.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.9f),
                             )
@@ -166,7 +244,7 @@ fun DiscoverScreen(
                                 containerColor = BrandDeepPurple,
                                 contentColor = BrandGoldYellow,
                             ),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         ) {
                             Text(stringResource(R.string.btn_open_key_tab))
                         }
@@ -200,9 +278,7 @@ fun DiscoverScreen(
                         OutlinedTextField(
                             value = uiState.youtubeUrlInput,
                             onValueChange = onUrlChange,
-                            placeholder = {
-                                Text(stringResource(R.string.placeholder_youtube_url))
-                            },
+                            placeholder = { Text(stringResource(R.string.placeholder_youtube_url)) },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Rounded.Link,
@@ -223,11 +299,8 @@ fun DiscoverScreen(
                                         onClick = {
                                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                             val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                                            if (text.isNotBlank()) {
-                                                onUrlChange(text.trim())
-                                            } else {
-                                                onShowMessage("Clipboard kosong.")
-                                            }
+                                            if (text.isNotBlank()) onUrlChange(text.trim())
+                                            else onShowMessage("Clipboard kosong.")
                                         },
                                         modifier = Modifier.testTag("paste_url_button"),
                                     ) {
@@ -245,6 +318,13 @@ fun DiscoverScreen(
                                 .fillMaxWidth()
                                 .testTag("youtube_url_input"),
                         )
+                        if (!uiState.activeProvider.supportsNativeVideoUrl) {
+                            Text(
+                                text = "Info: ${uiState.activeProvider.displayName} memproses berbasis prompt/teks (tidak menonton stream video langsung seperti Gemini).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
 
                     // Style selection
@@ -252,7 +332,6 @@ fun DiscoverScreen(
                         Text(
                             text = stringResource(R.string.label_clip_style),
                             style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
                         )
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -295,7 +374,6 @@ fun DiscoverScreen(
                             Text(
                                 text = stringResource(R.string.label_clip_duration),
                                 style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
                             )
                             Surface(
                                 color = MaterialTheme.colorScheme.secondaryContainer,
@@ -338,8 +416,8 @@ fun DiscoverScreen(
                                     else MaterialTheme.colorScheme.surfaceContainerLow,
                                     shape = RoundedCornerShape(10.dp),
                                     border = BorderStroke(
-                                        width = 1.dp,
-                                        color = if (active) MaterialTheme.colorScheme.primary
+                                        1.dp,
+                                        if (active) MaterialTheme.colorScheme.primary
                                         else MaterialTheme.colorScheme.outlineVariant,
                                     ),
                                 ) {
@@ -377,12 +455,12 @@ fun DiscoverScreen(
                                 modifier = Modifier.size(18.dp),
                             )
                             Text(
-                                text = stringResource(R.string.label_selected_model),
+                                text = "Model:",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                text = uiState.selectedModelId ?: "Belum dimuat dari API",
+                                text = uiState.selectedModelId ?: "Belum dipilih",
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                 color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
@@ -397,10 +475,14 @@ fun DiscoverScreen(
                         }
                     }
 
-                    // Primary CTA: Strictly locked until key is verified and model is loaded
+                    // Primary CTA respecting key gate, 100% quota lock, and cooldown
+                    val blockedByQuota = uiState.quotaStatus.isLocked
+                    val blockedByCooldown = uiState.cooldownRemainingSeconds > 0
+                    val buttonEnabled = uiState.isSearchUnlocked && !uiState.isAnalyzing && !blockedByQuota
+
                     Button(
                         onClick = onFindMoments,
-                        enabled = uiState.isSearchUnlocked && !uiState.isAnalyzing,
+                        enabled = buttonEnabled,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(54.dp)
@@ -422,22 +504,31 @@ fun DiscoverScreen(
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Text(
-                                    text = stringResource(R.string.btn_analyzing),
+                                    text = uiState.retryStatusMessage ?: stringResource(R.string.btn_analyzing),
                                     style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
+
                             !uiState.isSearchUnlocked -> {
-                                Icon(
-                                    imageVector = Icons.Rounded.Lock,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                                Icon(Icons.Rounded.Lock, null, Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = stringResource(R.string.btn_find_moments_locked),
-                                    style = MaterialTheme.typography.labelLarge,
-                                )
+                                Text(stringResource(R.string.btn_find_moments_locked))
                             }
+
+                            blockedByQuota -> {
+                                Icon(Icons.Rounded.Block, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Terkunci — Kuota 100% Tercapai")
+                            }
+
+                            blockedByCooldown -> {
+                                Icon(Icons.Rounded.Timer, null, Modifier.size(18.dp), tint = BrandGoldYellow)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Cari Momen (Jeda ${uiState.cooldownRemainingSeconds}d)")
+                            }
+
                             else -> {
                                 Icon(
                                     imageVector = Icons.Rounded.AutoAwesome,
@@ -447,7 +538,8 @@ fun DiscoverScreen(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = stringResource(R.string.btn_find_moments),
+                                    text = if (uiState.quotaStatus.needsConfirmation) "Cari Momen (Kuota ≥90%)"
+                                    else stringResource(R.string.btn_find_moments),
                                     style = MaterialTheme.typography.labelLarge,
                                 )
                             }
@@ -475,13 +567,25 @@ fun DiscoverScreen(
             }
         }
 
+        // Quick recovery actions when limited (429 / 100% quota)
+        if (uiState.showLimitRecoveryActions || uiState.quotaStatus.isLocked) {
+            item {
+                LimitRecoveryCard(
+                    provider = uiState.activeProvider,
+                    hasBackupKey = uiState.hasBackupKeyForActiveProvider,
+                    alternateProviderName = uiState.alternateFreeProvider?.first?.displayName,
+                    onSwitchBackupKey = onSwitchBackupKey,
+                    onSwitchAlternateProvider = onSwitchAlternateProvider,
+                    modifier = Modifier.widthIn(max = 680.dp),
+                )
+            }
+        }
+
         // Results Section or Empty State
         val result = uiState.currentResult
         if (result == null) {
             item {
-                EmptyMomentsCard(
-                    modifier = Modifier.widthIn(max = 680.dp),
-                )
+                EmptyMomentsCard(modifier = Modifier.widthIn(max = 680.dp))
             }
         } else {
             item {
@@ -492,14 +596,22 @@ fun DiscoverScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.results_heading),
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onBackground,
+                            )
+                            if (result.fromCache) {
+                                CacheHitPill()
+                            }
+                        }
                         Text(
-                            text = stringResource(R.string.results_heading),
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        )
-                        Text(
-                            text = "${result.moments.size} momen • ${result.style.emoji} ${result.style.label} • ${result.modelId}",
+                            text = "${result.moments.size} momen • ${result.provider.shortName} (${result.keySlot.shortLabel}) • ${result.modelId}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -510,11 +622,7 @@ fun DiscoverScreen(
                         onClick = { openExternalUrl(context, result.youtubeUrl) },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayCircle,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
+                        Icon(Icons.Rounded.PlayCircle, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Video")
                     }
@@ -548,7 +656,10 @@ fun DiscoverScreen(
 }
 
 @Composable
-private fun HeroBannerCard(keyStatus: KeyStatus) {
+private fun HeroBannerCard(
+    providerName: String,
+    keyStatus: KeyStatus,
+) {
     val previewPainter = if (LocalInspectionMode.current) {
         painterResource(R.drawable.img_hero_clipper)
     } else {
@@ -600,7 +711,7 @@ private fun HeroBannerCard(keyStatus: KeyStatus) {
                     shape = RoundedCornerShape(50.dp),
                 ) {
                     Text(
-                        text = stringResource(R.string.hero_badge),
+                        text = providerName.uppercase(),
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = BrandDeepPurple,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),

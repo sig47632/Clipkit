@@ -128,7 +128,7 @@ class ClipperKitUnitTest {
         assertTrue(forbidden is ClipperError.InvalidApiKey)
 
         val quota = client.mapHttpError(429, """{"error":{"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}""")
-        assertTrue(quota is ClipperError.QuotaExceeded)
+        assertTrue(quota is ClipperError.RateLimitRpm || quota is ClipperError.RateLimitRpd)
 
         val missingModel = client.mapHttpError(404, """{"error":{"message":"Model is not found"}}""")
         assertTrue(missingModel is ClipperError.ModelUnavailable)
@@ -167,7 +167,8 @@ class ClipperKitUnitTest {
 
         val models = client.parseModelsResponse(json)
         assertEquals(2, models.size)
-        assertEquals("example-model-pro", models[0].id)
-        assertNotNull(models.firstOrNull { it.id == "example-model-lite" })
+        assertEquals("example-model-lite", models[0].id)
+        assertTrue(models[0].isFreeTier)
+        assertNotNull(models.firstOrNull { it.id == "example-model-pro" })
     }
 }

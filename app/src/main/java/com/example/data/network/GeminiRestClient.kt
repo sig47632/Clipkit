@@ -1,5 +1,7 @@
 package com.example.data.network
 
+import com.example.data.guard.PromptOptimizer
+import com.example.data.model.AiProvider
 import com.example.data.model.ClipMoment
 import com.example.data.model.ClipStyle
 import com.example.data.model.ClipperError
@@ -24,45 +26,55 @@ class GeminiRestClient(
     private val baseUrl: String = BASE_URL,
 ) {
 
-    suspend fun fetchAvailableModels(apiKey: String): Result<List<GeminiModelInfo>> =
-        withContext(Dispatchers.IO) {
-            val cleanKey = apiKey.trim()
-            if (cleanKey.isEmpty()) {
-                return@withContext Result.failure(ClipperError.InvalidApiKey("Masukkan API key Gemini terlebih dahulu."))
-            }
-
-            val request = Request.Builder()
-                .url("$baseUrl/models?pageSize=100")
-                .header(HEADER_API_KEY, cleanKey)
-                .get()
-                .build()
-
-            try {
-                httpClient.newCall(request).execute().use { response ->
-                    val bodyStr = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        return@withContext Result.failure(mapHttpError(response.code, bodyStr))
-                    }
-                    val models = parseModelsResponse(bodyStr)
-                    if (models.isEmpty()) {
-                        return@withContext Result.failure(
-                            ClipperError.ModelUnavailable("Tidak ditemukan model yang mendukung generateContent pada akun API key ini.")
-                        )
-                    }
-                    Result.success(models)
-                }
-            } catch (e: UnknownHostException) {
-                Result.failure(ClipperError.NetworkDisconnected())
-            } catch (e: SocketTimeoutException) {
-                Result.failure(ClipperError.NetworkDisconnected("Koneksi timeout saat memeriksa API key. Coba lagi."))
-            } catch (e: IOException) {
-                Result.failure(ClipperError.NetworkDisconnected())
-            } catch (e: ClipperError) {
-                Result.failure(e)
-            } catch (e: Exception) {
-                Result.failure(ClipperError.InvalidResponse("Gagal membaca daftar model dari API."))
-            }
+    suspend fun fetchAvailableModels(
+        apiKey: String,
+        overrideBaseUrl: String = baseUrl,
+    ): Result<List<GeminiModelInfo>> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext Result.failure(ClipperError.InvalidApiKey("Masukkan API key Gemini terlebih dahulu."))
         }
+
+        val resolvedBase = try {
+            HttpErrorClassifier.normalizeHttpsBaseUrl(overrideBaseUrl, BASE_URL)
+        } catch (e: ClipperError) {
+            return@withContext Result.failure(e)
+        }
+
+        val request = Request.Builder()
+            .url("$resolvedBase/models?pageSize=100")
+            .header(HEADER_API_KEY, cleanKey)
+            .get()
+            .build()
+
+        try {
+            httpClient.newCall(request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(
+                        mapHttpError(response.code, bodyStr, response.header("Retry-After"))
+                    )
+                }
+                val models = parseModelsResponse(bodyStr)
+                if (models.isEmpty()) {
+                    return@withContext Result.failure(
+                        ClipperError.ModelUnavailable("Tidak ditemukan model yang mendukung generateContent pada akun API key ini.")
+                    )
+                }
+                Result.success(models)
+            }
+        } catch (e: UnknownHostException) {
+            Result.failure(ClipperError.NetworkDisconnected())
+        } catch (e: SocketTimeoutException) {
+            Result.failure(ClipperError.NetworkDisconnected("Koneksi timeout saat memeriksa API key. Coba lagi."))
+        } catch (e: IOException) {
+            Result.failure(ClipperError.NetworkDisconnected())
+        } catch (e: ClipperError) {
+            Result.failure(e)
+        } catch (e: Exception) {
+            Result.failure(ClipperError.InvalidResponse("Gagal membaca daftar model dari API."))
+        }
+    }
 
     suspend fun analyzeYouTubeVideo(
         apiKey: String,
@@ -70,14 +82,22 @@ class GeminiRestClient(
         youtubeUrl: String,
         style: ClipStyle,
         durationSeconds: Int,
+        overrideBaseUrl: String = baseUrl,
+        preOptimizedPrompt: String? = null,
     ): Result<List<ClipMoment>> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
             return@withContext Result.failure(ClipperError.InvalidApiKey())
         }
 
+        val resolvedBase = try {
+            HttpErrorClassifier.normalizeHttpsBaseUrl(overrideBaseUrl, BASE_URL)
+        } catch (e: ClipperError) {
+            return@withContext Result.failure(e)
+        }
+
         val normalizedModel = modelId.removePrefix("models/").trim()
-        if (!SAFE_MODEL_ID_REGEX.matches(normalizedModel)) {
+        if (!HttpErrorClassifier.isSafeModelId(normalizedModel)) {
             return@withContext Result.failure(ClipperError.ModelUnavailable("Nama model dari API tidak valid."))
         }
 
@@ -85,14 +105,13 @@ class GeminiRestClient(
             ?: return@withContext Result.failure(ClipperError.InvalidYoutubeUrl())
 
         val safeDuration = durationSeconds.coerceIn(15, 60)
-        val payload = buildGenerateContentPayload(
-            youtubeUrl = canonicalUrl,
-            style = style,
-            durationSeconds = safeDuration,
+        val promptText = PromptOptimizer.normalizeAndTrim(
+            preOptimizedPrompt ?: buildClipPrompt(style, safeDuration, isNativeVideo = true)
         )
+        val payload = buildGenerateContentPayload(canonicalUrl, promptText)
 
         val request = Request.Builder()
-            .url("$baseUrl/models/$normalizedModel:generateContent")
+            .url("$resolvedBase/models/$normalizedModel:generateContent")
             .header(HEADER_API_KEY, cleanKey)
             .header("Content-Type", "application/json; charset=utf-8")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
@@ -102,7 +121,9 @@ class GeminiRestClient(
             httpClient.newCall(request).execute().use { response ->
                 val bodyStr = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    return@withContext Result.failure(mapHttpError(response.code, bodyStr))
+                    return@withContext Result.failure(
+                        mapHttpError(response.code, bodyStr, response.header("Retry-After"))
+                    )
                 }
                 val text = extractModelText(bodyStr)
                     ?: return@withContext Result.failure(
@@ -152,6 +173,14 @@ class GeminiRestClient(
                 !lower.contains("image-generation") &&
                 !lower.contains("learnlm")
 
+            val isFreeLightweight = isRecommended && (
+                lower.contains("flash") ||
+                    lower.contains("lite") ||
+                    lower.contains("free") ||
+                    lower.contains("mini") ||
+                    lower.contains("nano")
+                )
+
             results.add(
                 GeminiModelInfo(
                     id = rawName,
@@ -160,13 +189,16 @@ class GeminiRestClient(
                     inputTokenLimit = obj.optInt("inputTokenLimit", 0),
                     outputTokenLimit = obj.optInt("outputTokenLimit", 0),
                     recommendedForVideo = isRecommended,
+                    isFreeTier = isFreeLightweight,
+                    provider = AiProvider.GEMINI,
                 )
             )
         }
 
-        // Dynamic capability sorting (never hardcodes any specific model name)
+        // Dynamic capability sorting (never hardcodes any specific model ID)
         return results.sortedWith(
             compareByDescending<GeminiModelInfo> { it.recommendedForVideo }
+                .thenByDescending { it.isFreeTier }
                 .thenByDescending { it.inputTokenLimit }
                 .thenBy { it.id }
         )
@@ -174,26 +206,8 @@ class GeminiRestClient(
 
     private fun buildGenerateContentPayload(
         youtubeUrl: String,
-        style: ClipStyle,
-        durationSeconds: Int,
+        optimizedPrompt: String,
     ): JSONObject {
-        val prompt = buildString {
-            appendLine("Tonton video YouTube ini secara menyeluruh dan temukan 5 sampai 10 momen paling menarik untuk dijadikan klip pendek vertikal (Reels/Shorts/TikTok).")
-            appendLine("Gaya momen yang dicari: ${style.label} — fokus pada ${style.promptInstruction}.")
-            appendLine("Target durasi setiap klip: sekitar $durationSeconds detik (rentang wajar ${ (durationSeconds - 5).coerceAtLeast(10) }-${ (durationSeconds + 5).coerceAtMost(65) } detik).")
-            appendLine("Gunakan bahasa Indonesia yang natural, tajam, dan siap pakai.")
-            appendLine("Urutkan berdasarkan skor paling tinggi (1-10).")
-            appendLine("Pastikan setiap item memiliki:")
-            appendLine("- mulai: timestamp format MM:SS atau HH:MM:SS")
-            appendLine("- selesai: timestamp format MM:SS atau HH:MM:SS")
-            appendLine("- hook: kalimat pembuka 1 baris yang memancing penonton bertahan 3 detik pertama")
-            appendLine("- alasan: alasan singkat mengapa momen ini menarik sesuai gaya ${style.label}")
-            appendLine("- skor: angka bulat 1 sampai 10")
-            appendLine("- caption: caption menarik siap unggah dalam bahasa Indonesia")
-            appendLine("- hashtag: array 3-5 hashtag relevan tanpa spasi (diawali #)")
-            appendLine("Kembalikan HANYA JSON array valid sesuai skema.")
-        }
-
         val itemSchema = JSONObject().apply {
             put("type", "OBJECT")
             put("properties", JSONObject().apply {
@@ -223,7 +237,7 @@ class GeminiRestClient(
                     put("file_uri", youtubeUrl)
                 })
             })
-            put(JSONObject().put("text", prompt))
+            put(JSONObject().put("text", optimizedPrompt))
         }
 
         return JSONObject().apply {
@@ -245,7 +259,6 @@ class GeminiRestClient(
         val sb = StringBuilder()
         for (i in 0 until parts.length()) {
             val part = parts.optJSONObject(i) ?: continue
-            // Skip internal thought tokens if returned by reasoning models
             if (part.optBoolean("thought", false)) continue
             val t = part.optString("text")
             if (t.isNotEmpty()) sb.append(t)
@@ -253,53 +266,35 @@ class GeminiRestClient(
         return sb.toString().takeIf { it.isNotBlank() }
     }
 
-    internal fun mapHttpError(code: Int, body: String): ClipperError {
-        val apiMsg = runCatching {
-            JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
-        }.getOrDefault("")
-        val apiStatus = runCatching {
-            JSONObject(body).optJSONObject("error")?.optString("status").orEmpty()
-        }.getOrDefault("")
-        val lower = "$apiStatus $apiMsg".lowercase(Locale.ROOT)
-
-        return when {
-            code == 429 || lower.contains("resource_exhausted") || lower.contains("quota") ->
-                ClipperError.QuotaExceeded()
-
-            code == 401 || code == 403 ||
-                lower.contains("api_key_invalid") ||
-                lower.contains("api key not valid") ||
-                lower.contains("invalid api key") ->
-                ClipperError.InvalidApiKey()
-
-            code == 404 || lower.contains("model is not found") || lower.contains("not supported for generatecontent") ->
-                ClipperError.ModelUnavailable()
-
-            lower.contains("private") || lower.contains("unavailable") || lower.contains("cannot fetch") ->
-                ClipperError.VideoPrivateOrUnsupported()
-
-            code == 400 && (lower.contains("file_uri") || lower.contains("youtube") || lower.contains("url")) ->
-                ClipperError.InvalidYoutubeUrl("Link YouTube tidak dapat diproses oleh AI. Pastikan link valid dan video bersifat publik.")
-
-            code == 400 && lower.contains("api key") ->
-                ClipperError.InvalidApiKey()
-
-            else -> {
-                val safeDetail = if (apiMsg.isNotBlank()) {
-                    "Permintaan gagal ($code): ${apiMsg.take(180)}"
-                } else {
-                    "Permintaan ke Gemini API gagal (kode HTTP $code)."
-                }
-                ClipperError.ApiFailure(code, safeDetail)
-            }
-        }
-    }
+    internal fun mapHttpError(
+        code: Int,
+        body: String,
+        retryAfterHeader: String? = null,
+    ): ClipperError = HttpErrorClassifier.classifyHttpError(code, body, retryAfterHeader)
 
     companion object {
         const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
         private const val HEADER_API_KEY = "x-goog-api-key"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private val SAFE_MODEL_ID_REGEX = Regex("^[a-zA-Z0-9._-]+$")
+
+        fun buildClipPrompt(
+            style: ClipStyle,
+            durationSeconds: Int,
+            isNativeVideo: Boolean,
+            youtubeUrl: String = "",
+        ): String = buildString {
+            if (isNativeVideo) {
+                appendLine("Tonton video YouTube ini dan temukan 5-10 momen terbaik untuk klip vertikal.")
+            } else {
+                appendLine("Buat 5-8 kandidat segmen klip vertikal untuk video YouTube publik: $youtubeUrl")
+                appendLine("Catatan: kamu tidak mengakses stream video langsung, jadi rancang rekomendasi segmen, hook, alasan, caption, dan hashtag paling relevan.")
+            }
+            appendLine("Gaya: ${style.label} (${style.promptInstruction}).")
+            appendLine("Target durasi: ~$durationSeconds dtk (rentang ${(durationSeconds - 5).coerceAtLeast(10)}-${(durationSeconds + 5).coerceAtMost(65)} dtk).")
+            appendLine("Bahasa Indonesia natural, urut skor tertinggi 1-10.")
+            appendLine("Field JSON array: mulai (MM:SS), selesai (MM:SS), hook, alasan, skor (int 1-10), caption, hashtag (array 3-5 string diawali #).")
+            appendLine("Kembalikan HANYA JSON array valid.")
+        }
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)

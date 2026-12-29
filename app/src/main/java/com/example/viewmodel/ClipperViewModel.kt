@@ -5,15 +5,25 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
+import com.example.data.guard.QuotaGuard
+import com.example.data.guard.RateLimiter
+import com.example.data.local.CacheRepository
 import com.example.data.local.HistoryRepository
+import com.example.data.local.LimitEventRepository
 import com.example.data.media.LocalVideoMeta
 import com.example.data.media.VideoClipExporter
+import com.example.data.model.AiProvider
 import com.example.data.model.ClipAnalysisResult
 import com.example.data.model.ClipMoment
 import com.example.data.model.ClipStyle
 import com.example.data.model.ClipperError
 import com.example.data.model.GeminiModelInfo
-import com.example.data.network.GeminiRestClient
+import com.example.data.model.KeySlot
+import com.example.data.model.KeySlotSummary
+import com.example.data.model.LimitEvent
+import com.example.data.model.ProviderConfig
+import com.example.data.model.QuotaStatus
+import com.example.data.network.AiGatewayRepository
 import com.example.data.preferences.AppPreferences
 import com.example.data.security.ApiKeyVault
 import com.example.data.util.YouTubeUrlParser
@@ -48,15 +58,32 @@ sealed interface ExportState {
 
 data class ClipperUiState(
     val currentTab: AppTab = AppTab.DISCOVER,
+
+    // Multi-provider & Multi-key state
+    val activeProvider: AiProvider = AiProvider.GEMINI,
+    val providerConfigs: Map<AiProvider, ProviderConfig> = AiProvider.entries.associateWith { ProviderConfig(it) },
+    val slotSummaries: List<KeySlotSummary> = emptyList(),
     val keyStatus: KeyStatus = KeyStatus.Missing,
     val keyInputDraft: String = "",
-    val hasStoredKey: Boolean = false,
-    val maskedKeyPreview: String? = null,
+    val baseUrlDraft: String = AiProvider.GEMINI.defaultBaseUrl,
+    val customModelDraft: String = "",
     val availableModels: List<GeminiModelInfo> = emptyList(),
-    val selectedModelId: String? = null,
     val isLoadingModels: Boolean = false,
+    val isTestingConnection: Boolean = false,
     val keyFeedbackMessage: String? = null,
     val isKeyFeedbackError: Boolean = false,
+
+    // Guard / Warning state
+    val quotaStatus: QuotaStatus = QuotaStatus(
+        dateKey = QuotaGuard.currentDateKey(),
+        usedToday = 0,
+        dailyLimit = ProviderConfig.DEFAULT_DAILY_LIMIT,
+    ),
+    val cooldownRemainingSeconds: Int = 0,
+    val cacheEntryCount: Int = 0,
+    val showHardWarningDialog: Boolean = false,
+    val showLimitRecoveryActions: Boolean = false,
+    val retryStatusMessage: String? = null,
 
     // Discovery tab
     val youtubeUrlInput: String = "",
@@ -77,6 +104,43 @@ data class ClipperUiState(
     // UI Feedback
     val snackbarMessage: String? = null,
 ) {
+    val activeConfig: ProviderConfig
+        get() = providerConfigs[activeProvider] ?: ProviderConfig(activeProvider)
+
+    val activeKeySlot: KeySlot
+        get() = activeConfig.activeKeySlot
+
+    val activeSlotSummary: KeySlotSummary?
+        get() = slotSummaries.firstOrNull {
+            it.provider == activeProvider && it.slot == activeKeySlot
+        }
+
+    val hasStoredKey: Boolean
+        get() = activeSlotSummary?.hasKey == true
+
+    val maskedKeyPreview: String?
+        get() = activeSlotSummary?.maskedPreview
+
+    val selectedModelId: String?
+        get() = activeConfig.effectiveModelId
+
+    val filteredModels: List<GeminiModelInfo>
+        get() = if (activeConfig.freeModelsOnly) {
+            availableModels.filter { it.isFreeTier }
+        } else {
+            availableModels
+        }
+
+    val hasBackupKeyForActiveProvider: Boolean
+        get() = slotSummaries.any {
+            it.provider == activeProvider && it.slot == activeKeySlot.other() && it.hasKey
+        }
+
+    val alternateFreeProvider: Pair<AiProvider, KeySlot>?
+        get() = slotSummaries
+            .firstOrNull { it.provider != activeProvider && it.provider.isFreeTier && it.hasKey }
+            ?.let { it.provider to it.slot }
+
     val isSearchUnlocked: Boolean
         get() = keyStatus is KeyStatus.Verified && !selectedModelId.isNullOrBlank()
 }
@@ -84,7 +148,11 @@ data class ClipperUiState(
 class ClipperViewModel(
     private val apiKeyVault: ApiKeyVault,
     private val appPreferences: AppPreferences,
-    private val geminiClient: GeminiRestClient,
+    private val aiGateway: AiGatewayRepository,
+    private val rateLimiter: RateLimiter,
+    private val quotaGuard: QuotaGuard,
+    private val cacheRepository: CacheRepository,
+    private val limitEventRepository: LimitEventRepository,
     private val historyRepository: HistoryRepository,
     private val videoClipExporter: VideoClipExporter,
 ) : ViewModel() {
@@ -104,56 +172,194 @@ class ClipperViewModel(
         initialValue = emptyList(),
     )
 
+    val limitEvents: StateFlow<List<LimitEvent>> = limitEventRepository.observeEvents().stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = emptyList(),
+    )
+
     private var exportJob: Job? = null
+    private var quotaObserverJob: Job? = null
 
     init {
-        restoreStoredKeyAndModels()
+        observeCooldownAndCache()
+        restoreState()
     }
 
-    private fun restoreStoredKeyAndModels() {
+    private fun observeCooldownAndCache() {
         viewModelScope.launch {
-            val savedModel = appPreferences.selectedModelId.first()
-            val hasKey = apiKeyVault.hasKey()
-            val masked = apiKeyVault.getMaskedPreview()
-            if (!hasKey) {
-                _uiState.update {
-                    it.copy(
-                        hasStoredKey = false,
-                        maskedKeyPreview = null,
-                        keyStatus = KeyStatus.Missing,
-                        selectedModelId = null,
-                    )
-                }
-                return@launch
+            rateLimiter.remainingSeconds.collect { left ->
+                _uiState.update { it.copy(cooldownRemainingSeconds = left) }
             }
+        }
+        viewModelScope.launch {
+            cacheRepository.observeEntryCount().collect { count ->
+                _uiState.update { it.copy(cacheEntryCount = count) }
+            }
+        }
+    }
 
-            val decrypted = apiKeyVault.loadKey()
-            if (decrypted.isNullOrBlank()) {
-                _uiState.update {
-                    it.copy(
-                        hasStoredKey = false,
-                        maskedKeyPreview = null,
-                        keyStatus = KeyStatus.Invalid("Kunci tersimpan tidak dapat dibaca. Masukkan kembali API key kamu."),
-                    )
-                }
-                return@launch
-            }
+    private fun restoreState() {
+        viewModelScope.launch {
+            val activeProvider = appPreferences.activeProvider.first()
+            val configs = appPreferences.allProviderConfigs.first()
+            val activeConfig = configs[activeProvider] ?: ProviderConfig(activeProvider)
+            val summaries = apiKeyVault.allSlotSummaries()
 
             _uiState.update {
                 it.copy(
-                    hasStoredKey = true,
-                    maskedKeyPreview = masked,
-                    selectedModelId = savedModel,
-                    keyStatus = KeyStatus.Verifying,
-                    isLoadingModels = true,
+                    activeProvider = activeProvider,
+                    providerConfigs = configs,
+                    slotSummaries = summaries,
+                    baseUrlDraft = activeConfig.baseUrl,
+                    customModelDraft = activeConfig.customModelId,
                 )
             }
-            verifyAndLoadModelsInternal(decrypted, saveOnSuccess = false, preferredModelId = savedModel)
+            observeQuotaFor(activeProvider, activeConfig.dailyLimit)
+            verifyCurrentSlotOnStartup(activeConfig)
         }
+    }
+
+    private fun observeQuotaFor(provider: AiProvider, dailyLimit: Int) {
+        quotaObserverJob?.cancel()
+        quotaObserverJob = viewModelScope.launch {
+            quotaGuard.observeStatus(provider, dailyLimit).collect { status ->
+                _uiState.update { it.copy(quotaStatus = status) }
+            }
+        }
+    }
+
+    private suspend fun verifyCurrentSlotOnStartup(config: ProviderConfig) {
+        val decrypted = apiKeyVault.loadKey(config.provider, config.activeKeySlot)
+        if (decrypted.isNullOrBlank()) {
+            refreshSlotSummaries()
+            _uiState.update {
+                it.copy(
+                    keyStatus = KeyStatus.Missing,
+                    availableModels = emptyList(),
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                keyStatus = KeyStatus.Verifying,
+                isLoadingModels = true,
+            )
+        }
+        verifyAndLoadModelsInternal(
+            provider = config.provider,
+            slot = config.activeKeySlot,
+            baseUrl = config.baseUrl,
+            apiKey = decrypted,
+            saveOnSuccess = false,
+            preferredModelId = config.selectedModelId,
+        )
+    }
+
+    private fun refreshSlotSummaries() {
+        _uiState.update { it.copy(slotSummaries = apiKeyVault.allSlotSummaries()) }
     }
 
     fun selectTab(tab: AppTab) {
         _uiState.update { it.copy(currentTab = tab) }
+    }
+
+    fun selectProvider(provider: AiProvider) {
+        viewModelScope.launch {
+            val config = _uiState.value.providerConfigs[provider] ?: appPreferences.getProviderConfig(provider)
+            appPreferences.setActiveProvider(provider)
+            _uiState.update {
+                it.copy(
+                    activeProvider = provider,
+                    baseUrlDraft = config.baseUrl,
+                    customModelDraft = config.customModelId,
+                    keyInputDraft = "",
+                    keyFeedbackMessage = null,
+                    isKeyFeedbackError = false,
+                    analysisError = null,
+                    showLimitRecoveryActions = false,
+                )
+            }
+            observeQuotaFor(provider, config.dailyLimit)
+            verifyCurrentSlotOnStartup(config)
+        }
+    }
+
+    fun selectKeySlot(slot: KeySlot) {
+        viewModelScope.launch {
+            val provider = _uiState.value.activeProvider
+            val updatedConfig = _uiState.value.activeConfig.copy(activeKeySlot = slot)
+            appPreferences.saveProviderConfig(updatedConfig)
+            _uiState.update {
+                it.copy(
+                    providerConfigs = it.providerConfigs + (provider to updatedConfig),
+                    keyInputDraft = "",
+                    keyFeedbackMessage = null,
+                    isKeyFeedbackError = false,
+                    showLimitRecoveryActions = false,
+                )
+            }
+            verifyCurrentSlotOnStartup(updatedConfig)
+        }
+    }
+
+    fun switchToBackupKey() {
+        val state = _uiState.value
+        val otherSlot = state.activeKeySlot.other()
+        if (!apiKeyVault.hasKey(state.activeProvider, otherSlot)) {
+            _uiState.update {
+                it.copy(
+                    snackbarMessage = "Slot ${otherSlot.label} untuk ${state.activeProvider.shortName} belum diisi.",
+                    currentTab = AppTab.SETTINGS,
+                )
+            }
+            return
+        }
+        selectKeySlot(otherSlot)
+        _uiState.update {
+            it.copy(
+                analysisError = null,
+                showLimitRecoveryActions = false,
+                snackbarMessage = "Beralih ke ${otherSlot.label} (${state.activeProvider.shortName}).",
+            )
+        }
+    }
+
+    fun switchToAlternateFreeProvider() {
+        val alt = _uiState.value.alternateFreeProvider
+        if (alt == null) {
+            // Switch tab to Settings so user can add another free provider key
+            _uiState.update {
+                it.copy(
+                    currentTab = AppTab.SETTINGS,
+                    snackbarMessage = "Pilih OpenRouter Free atau Groq Free lalu masukkan API key gratisnya.",
+                )
+            }
+            return
+        }
+        val (provider, slot) = alt
+        viewModelScope.launch {
+            val baseConfig = _uiState.value.providerConfigs[provider] ?: appPreferences.getProviderConfig(provider)
+            val updated = baseConfig.copy(activeKeySlot = slot)
+            appPreferences.saveProviderConfig(updated)
+            appPreferences.setActiveProvider(provider)
+            _uiState.update {
+                it.copy(
+                    activeProvider = provider,
+                    providerConfigs = it.providerConfigs + (provider to updated),
+                    baseUrlDraft = updated.baseUrl,
+                    customModelDraft = updated.customModelId,
+                    keyInputDraft = "",
+                    analysisError = null,
+                    showLimitRecoveryActions = false,
+                    snackbarMessage = "Beralih ke ${provider.displayName} (${slot.label}).",
+                )
+            }
+            observeQuotaFor(provider, updated.dailyLimit)
+            verifyCurrentSlotOnStartup(updated)
+        }
     }
 
     fun updateKeyDraft(value: String) {
@@ -166,15 +372,40 @@ class ClipperViewModel(
         }
     }
 
+    fun updateBaseUrlDraft(value: String) {
+        _uiState.update { it.copy(baseUrlDraft = value) }
+    }
+
+    fun saveProviderBaseUrl() {
+        viewModelScope.launch {
+            val state = _uiState.value
+            val config = state.activeConfig.copy(
+                baseUrl = state.baseUrlDraft.trim().ifBlank { state.activeProvider.defaultBaseUrl }
+            )
+            appPreferences.saveProviderConfig(config)
+            _uiState.update {
+                it.copy(
+                    providerConfigs = it.providerConfigs + (state.activeProvider to config),
+                    baseUrlDraft = config.baseUrl,
+                    snackbarMessage = "Base URL ${state.activeProvider.shortName} disimpan.",
+                )
+            }
+        }
+    }
+
     fun verifyAndSaveKey() {
-        val candidate = _uiState.value.keyInputDraft.trim()
-            .ifEmpty { apiKeyVault.loadKey().orEmpty() }
+        val state = _uiState.value
+        val provider = state.activeProvider
+        val slot = state.activeKeySlot
+        val baseUrl = state.baseUrlDraft.trim().ifBlank { provider.defaultBaseUrl }
+        val candidate = state.keyInputDraft.trim()
+            .ifEmpty { apiKeyVault.loadKey(provider, slot).orEmpty() }
             .trim()
 
         if (candidate.isEmpty()) {
             _uiState.update {
                 it.copy(
-                    keyStatus = KeyStatus.Invalid("Masukkan API key Gemini terlebih dahulu."),
+                    keyStatus = KeyStatus.Invalid("Masukkan API key ${provider.shortName} (${slot.label}) terlebih dahulu."),
                     keyFeedbackMessage = "API key belum diisi.",
                     isKeyFeedbackError = true,
                 )
@@ -183,8 +414,11 @@ class ClipperViewModel(
         }
 
         viewModelScope.launch {
+            val updatedConfig = state.activeConfig.copy(baseUrl = baseUrl)
+            appPreferences.saveProviderConfig(updatedConfig)
             _uiState.update {
                 it.copy(
+                    providerConfigs = it.providerConfigs + (provider to updatedConfig),
                     keyStatus = KeyStatus.Verifying,
                     isLoadingModels = true,
                     keyFeedbackMessage = null,
@@ -192,20 +426,65 @@ class ClipperViewModel(
                 )
             }
             verifyAndLoadModelsInternal(
+                provider = provider,
+                slot = slot,
+                baseUrl = baseUrl,
                 apiKey = candidate,
                 saveOnSuccess = true,
-                preferredModelId = _uiState.value.selectedModelId,
+                preferredModelId = updatedConfig.selectedModelId,
             )
         }
     }
 
+    fun testConnectionLight() {
+        val state = _uiState.value
+        val provider = state.activeProvider
+        val slot = state.activeKeySlot
+        val key = state.keyInputDraft.trim().ifEmpty { apiKeyVault.loadKey(provider, slot).orEmpty() }
+        if (key.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    keyFeedbackMessage = "Masukkan API key terlebih dahulu untuk Test Koneksi.",
+                    isKeyFeedbackError = true,
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isTestingConnection = true, keyFeedbackMessage = null) }
+            val result = aiGateway.testConnectionLight(
+                config = state.activeConfig.copy(baseUrl = state.baseUrlDraft.trim().ifBlank { provider.defaultBaseUrl }),
+                apiKey = key,
+            )
+            result.onSuccess { count ->
+                _uiState.update {
+                    it.copy(
+                        isTestingConnection = false,
+                        keyFeedbackMessage = "Test koneksi OK! ${provider.displayName} merespons dengan $count model.",
+                        isKeyFeedbackError = false,
+                    )
+                }
+            }.onFailure { err ->
+                val msg = (err as? ClipperError)?.userMessage ?: err.message ?: "Test koneksi gagal."
+                _uiState.update {
+                    it.copy(
+                        isTestingConnection = false,
+                        keyFeedbackMessage = "Test gagal: $msg",
+                        isKeyFeedbackError = true,
+                    )
+                }
+            }
+        }
+    }
+
     fun refreshModels() {
-        val stored = apiKeyVault.loadKey()
+        val state = _uiState.value
+        val stored = apiKeyVault.loadKey(state.activeProvider, state.activeKeySlot)
         if (stored.isNullOrBlank()) {
             _uiState.update {
                 it.copy(
                     keyStatus = KeyStatus.Missing,
-                    hasStoredKey = false,
                     keyFeedbackMessage = "Masukkan & simpan API key terlebih dahulu.",
                     isKeyFeedbackError = true,
                 )
@@ -215,64 +494,73 @@ class ClipperViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingModels = true, keyFeedbackMessage = null) }
             verifyAndLoadModelsInternal(
+                provider = state.activeProvider,
+                slot = state.activeKeySlot,
+                baseUrl = state.activeConfig.baseUrl,
                 apiKey = stored,
                 saveOnSuccess = false,
-                preferredModelId = _uiState.value.selectedModelId,
+                preferredModelId = state.activeConfig.selectedModelId,
             )
         }
     }
 
     private suspend fun verifyAndLoadModelsInternal(
+        provider: AiProvider,
+        slot: KeySlot,
+        baseUrl: String,
         apiKey: String,
         saveOnSuccess: Boolean,
         preferredModelId: String?,
     ) {
-        val result = geminiClient.fetchAvailableModels(apiKey)
+        val result = aiGateway.fetchModels(provider, apiKey, baseUrl)
         result.onSuccess { models ->
             val chosenModel = models.firstOrNull { it.id == preferredModelId }?.id
-                ?: models.firstOrNull { it.recommendedForVideo }?.id
+                ?: models.firstOrNull { it.isFreeTier }?.id
                 ?: models.first().id
 
             if (saveOnSuccess) {
-                apiKeyVault.saveKey(apiKey, isVerified = true)
-            } else if (apiKeyVault.hasKey()) {
-                apiKeyVault.setVerified(true)
+                apiKeyVault.saveKey(apiKey, isVerified = true, provider = provider, slot = slot)
+            } else if (apiKeyVault.hasKey(provider, slot)) {
+                apiKeyVault.setVerified(true, provider = provider, slot = slot)
             }
-            appPreferences.setSelectedModelId(chosenModel)
+
+            val currentCfg = _uiState.value.providerConfigs[provider] ?: ProviderConfig(provider)
+            val updatedCfg = currentCfg.copy(
+                baseUrl = baseUrl,
+                activeKeySlot = slot,
+                selectedModelId = chosenModel,
+            )
+            appPreferences.saveProviderConfig(updatedCfg)
+            refreshSlotSummaries()
 
             val masked = ApiKeyVault.maskKey(apiKey)
+            val freeCount = models.count { it.isFreeTier }
             _uiState.update {
                 it.copy(
                     keyInputDraft = "",
-                    hasStoredKey = true,
-                    maskedKeyPreview = masked,
+                    providerConfigs = it.providerConfigs + (provider to updatedCfg),
                     availableModels = models,
-                    selectedModelId = chosenModel,
                     isLoadingModels = false,
                     keyStatus = KeyStatus.Verified(masked, models.size),
-                    keyFeedbackMessage = "Key valid! ${models.size} model berhasil dimuat langsung dari API.",
+                    keyFeedbackMessage = "Key valid! ${models.size} model dimuat ($freeCount gratis/ringan).",
                     isKeyFeedbackError = false,
                     analysisError = null,
+                    showLimitRecoveryActions = false,
                 )
             }
         }.onFailure { err ->
-            val message = when (err) {
-                is ClipperError -> err.userMessage
-                else -> err.message ?: "Gagal memeriksa API key."
-            }
+            val message = (err as? ClipperError)?.userMessage ?: err.message ?: "Gagal memeriksa API key."
             if (!saveOnSuccess && err is ClipperError.InvalidApiKey) {
-                apiKeyVault.setVerified(false)
+                apiKeyVault.setVerified(false, provider = provider, slot = slot)
             }
+            refreshSlotSummaries()
             _uiState.update {
                 it.copy(
                     isLoadingModels = false,
-                    keyStatus = if (err is ClipperError.NetworkDisconnected && it.hasStoredKey && !it.selectedModelId.isNullOrBlank()) {
-                        KeyStatus.Invalid(message)
-                    } else {
-                        KeyStatus.Invalid(message)
-                    },
+                    keyStatus = KeyStatus.Invalid(message),
                     keyFeedbackMessage = message,
                     isKeyFeedbackError = true,
+                    showLimitRecoveryActions = err is ClipperError.RateLimitRpd || err is ClipperError.RateLimitRpm,
                 )
             }
         }
@@ -280,31 +568,123 @@ class ClipperViewModel(
 
     fun selectModel(modelId: String) {
         viewModelScope.launch {
-            appPreferences.setSelectedModelId(modelId)
+            val state = _uiState.value
+            val updated = state.activeConfig.copy(
+                selectedModelId = modelId,
+                customModelId = "",
+            )
+            appPreferences.saveProviderConfig(updated)
             _uiState.update {
                 it.copy(
-                    selectedModelId = modelId,
+                    providerConfigs = it.providerConfigs + (state.activeProvider to updated),
+                    customModelDraft = "",
                     snackbarMessage = "Model diubah ke $modelId",
                 )
             }
         }
     }
 
+    fun updateCustomModelDraft(value: String) {
+        _uiState.update { it.copy(customModelDraft = value) }
+    }
+
+    fun applyCustomModelId() {
+        viewModelScope.launch {
+            val state = _uiState.value
+            val custom = state.customModelDraft.trim()
+            val updated = state.activeConfig.copy(customModelId = custom)
+            appPreferences.saveProviderConfig(updated)
+            _uiState.update {
+                it.copy(
+                    providerConfigs = it.providerConfigs + (state.activeProvider to updated),
+                    snackbarMessage = if (custom.isEmpty()) "Custom Model ID dikosongkan."
+                    else "Custom Model aktif: $custom",
+                )
+            }
+        }
+    }
+
+    fun toggleFreeModelsOnly(enabled: Boolean) {
+        viewModelScope.launch {
+            val state = _uiState.value
+            val updated = state.activeConfig.copy(freeModelsOnly = enabled)
+            appPreferences.saveProviderConfig(updated)
+            _uiState.update {
+                it.copy(providerConfigs = it.providerConfigs + (state.activeProvider to updated))
+            }
+        }
+    }
+
+    fun updateDailyLimit(limit: Int) {
+        viewModelScope.launch {
+            val state = _uiState.value
+            val safe = limit.coerceIn(5, 5000)
+            val updated = state.activeConfig.copy(dailyLimit = safe)
+            appPreferences.saveProviderConfig(updated)
+            _uiState.update {
+                it.copy(providerConfigs = it.providerConfigs + (state.activeProvider to updated))
+            }
+            observeQuotaFor(state.activeProvider, safe)
+        }
+    }
+
+    fun updateCooldownSeconds(seconds: Int) {
+        viewModelScope.launch {
+            val state = _uiState.value
+            val safe = seconds.coerceIn(1, 120)
+            val updated = state.activeConfig.copy(cooldownSeconds = safe)
+            appPreferences.saveProviderConfig(updated)
+            _uiState.update {
+                it.copy(providerConfigs = it.providerConfigs + (state.activeProvider to updated))
+            }
+        }
+    }
+
+    fun resetTodayQuota() {
+        viewModelScope.launch {
+            val state = _uiState.value
+            quotaGuard.resetToday(state.activeProvider, state.activeConfig.dailyLimit)
+            _uiState.update {
+                it.copy(
+                    showLimitRecoveryActions = false,
+                    analysisError = null,
+                    snackbarMessage = "Counter harian ${state.activeProvider.shortName} direset ke 0.",
+                )
+            }
+        }
+    }
+
+    fun clearResponseCache() {
+        viewModelScope.launch {
+            cacheRepository.clearAll()
+            _uiState.update { it.copy(snackbarMessage = "Cache respons AI dibersihkan.") }
+        }
+    }
+
+    fun clearLimitEvents() {
+        viewModelScope.launch {
+            limitEventRepository.clearAll()
+            _uiState.update { it.copy(snackbarMessage = "Riwayat limit dibersihkan.") }
+        }
+    }
+
     fun deleteStoredKey() {
         viewModelScope.launch {
-            apiKeyVault.clearKey()
-            appPreferences.setSelectedModelId(null)
+            val state = _uiState.value
+            apiKeyVault.clearKey(state.activeProvider, state.activeKeySlot)
+            val updated = state.activeConfig.copy(selectedModelId = null, customModelId = "")
+            appPreferences.saveProviderConfig(updated)
+            refreshSlotSummaries()
             _uiState.update {
                 it.copy(
                     keyInputDraft = "",
-                    hasStoredKey = false,
-                    maskedKeyPreview = null,
+                    customModelDraft = "",
+                    providerConfigs = it.providerConfigs + (state.activeProvider to updated),
                     availableModels = emptyList(),
-                    selectedModelId = null,
                     keyStatus = KeyStatus.Missing,
-                    keyFeedbackMessage = "API key terenkripsi telah dihapus dari perangkat.",
+                    keyFeedbackMessage = "${state.activeKeySlot.label} (${state.activeProvider.shortName}) dihapus terenkripsi dari HP.",
                     isKeyFeedbackError = false,
-                    snackbarMessage = "API key dihapus. Tombol Cari Momen dikunci.",
+                    snackbarMessage = "${state.activeKeySlot.label} dihapus. Tombol Cari Momen dikunci.",
                 )
             }
         }
@@ -321,6 +701,7 @@ class ClipperViewModel(
             it.copy(
                 youtubeUrlInput = url,
                 analysisError = null,
+                showLimitRecoveryActions = false,
             )
         }
     }
@@ -333,98 +714,154 @@ class ClipperViewModel(
         _uiState.update { it.copy(targetDurationSeconds = seconds.coerceIn(15, 60)) }
     }
 
-    fun findMoments() {
+    fun findMoments(bypassConfirmation: Boolean = false) {
         val state = _uiState.value
         if (!state.isSearchUnlocked) {
             _uiState.update {
                 it.copy(
-                    analysisError = "Verifikasi API key Gemini di tab Kunci terlebih dahulu.",
+                    analysisError = "Verifikasi API key di tab Kunci terlebih dahulu.",
                     currentTab = AppTab.SETTINGS,
                 )
             }
             return
         }
 
-        val rawUrl = state.youtubeUrlInput.trim()
-        val videoId = YouTubeUrlParser.extractVideoId(rawUrl)
-        val canonicalUrl = YouTubeUrlParser.normalizeToWatchUrl(rawUrl)
-        if (videoId == null || canonicalUrl == null) {
+        if (!YouTubeUrlParser.isValidYouTubeUrl(state.youtubeUrlInput.trim())) {
             _uiState.update {
                 it.copy(analysisError = ClipperError.InvalidYoutubeUrl().userMessage)
             }
             return
         }
 
-        val apiKey = apiKeyVault.loadKey()
+        if (state.quotaStatus.isLocked) {
+            _uiState.update {
+                it.copy(
+                    analysisError = ClipperError.DailyGuardLocked(
+                        "Kuota harian ${state.activeProvider.shortName} sudah 100% (${state.quotaStatus.usedToday}/${state.quotaStatus.safeLimit}). Reset counter atau pindah provider gratis."
+                    ).userMessage,
+                    showLimitRecoveryActions = true,
+                )
+            }
+            return
+        }
+
+        if (!bypassConfirmation && state.quotaStatus.needsConfirmation) {
+            _uiState.update { it.copy(showHardWarningDialog = true) }
+            return
+        }
+
+        executeFindMoments(bypassCache = false)
+    }
+
+    fun dismissHardWarningDialog() {
+        _uiState.update { it.copy(showHardWarningDialog = false) }
+    }
+
+    fun confirmHardWarningAndSend() {
+        _uiState.update { it.copy(showHardWarningDialog = false) }
+        executeFindMoments(bypassCache = false)
+    }
+
+    private fun executeFindMoments(bypassCache: Boolean) {
+        val state = _uiState.value
+        val config = state.activeConfig
+        val apiKey = apiKeyVault.loadKey(config.provider, config.activeKeySlot)
         if (apiKey.isNullOrBlank()) {
+            refreshSlotSummaries()
             _uiState.update {
                 it.copy(
                     keyStatus = KeyStatus.Missing,
-                    hasStoredKey = false,
                     analysisError = ClipperError.InvalidApiKey().userMessage,
                 )
             }
             return
         }
 
-        val modelId = state.selectedModelId ?: return
+        val canonicalUrl = YouTubeUrlParser.normalizeToWatchUrl(state.youtubeUrlInput.trim())
+        val videoId = YouTubeUrlParser.extractVideoId(state.youtubeUrlInput.trim())
+        if (canonicalUrl == null || videoId == null) {
+            _uiState.update {
+                it.copy(analysisError = ClipperError.InvalidYoutubeUrl().userMessage)
+            }
+            return
+        }
 
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isAnalyzing = true,
                     analysisError = null,
+                    showLimitRecoveryActions = false,
+                    retryStatusMessage = null,
                 )
             }
 
-            val result = geminiClient.analyzeYouTubeVideo(
+            val result = aiGateway.analyzeVideoMoments(
+                config = config,
                 apiKey = apiKey,
-                modelId = modelId,
                 youtubeUrl = canonicalUrl,
                 style = state.selectedStyle,
                 durationSeconds = state.targetDurationSeconds,
+                bypassCache = bypassCache,
+                onRetryStatus = { msg ->
+                    _uiState.update { it.copy(retryStatusMessage = msg) }
+                },
             )
 
-            result.onSuccess { moments ->
-                val sorted = moments.sortedWith(
-                    compareByDescending<ClipMoment> { it.skor }.thenBy { it.startSeconds }
-                )
+            result.onSuccess { outcome ->
                 val analysis = ClipAnalysisResult(
                     youtubeUrl = canonicalUrl,
                     videoId = videoId,
                     style = state.selectedStyle,
                     targetDurationSeconds = state.targetDurationSeconds,
-                    modelId = modelId,
-                    moments = sorted,
+                    modelId = outcome.modelId,
+                    moments = outcome.moments,
+                    provider = outcome.provider,
+                    keySlot = outcome.keySlot,
+                    fromCache = outcome.fromCache,
                 )
                 val savedId = runCatching { historyRepository.save(analysis) }.getOrDefault(0L)
+                val note = when {
+                    outcome.fromCache -> "Dimuat dari cache lokal (hemat kuota!)."
+                    outcome.retryCount > 0 -> "Ditemukan ${outcome.moments.size} momen (setelah ${outcome.retryCount}x retry RPM)."
+                    else -> "Ditemukan ${outcome.moments.size} momen (${outcome.optimizedPromptChars} karakter prompt)."
+                }
                 _uiState.update {
                     it.copy(
                         isAnalyzing = false,
+                        retryStatusMessage = null,
                         currentResult = analysis.copy(id = savedId),
                         analysisError = null,
-                        snackbarMessage = "Ditemukan ${sorted.size} momen terbaik!",
+                        showLimitRecoveryActions = false,
+                        snackbarMessage = note,
                     )
                 }
             }.onFailure { err ->
-                val message = when (err) {
-                    is ClipperError -> err.userMessage
-                    else -> err.message ?: "Gagal menganalisis video."
-                }
+                val message = (err as? ClipperError)?.userMessage ?: err.message ?: "Gagal menganalisis video."
+                val isLimitError = err is ClipperError.RateLimitRpd ||
+                    err is ClipperError.RateLimitRpm ||
+                    err is ClipperError.DailyGuardLocked ||
+                    err is ClipperError.QuotaExceeded
+
                 if (err is ClipperError.InvalidApiKey) {
-                    apiKeyVault.setVerified(false)
+                    apiKeyVault.setVerified(false, config.provider, config.activeKeySlot)
+                    refreshSlotSummaries()
                     _uiState.update {
                         it.copy(
                             isAnalyzing = false,
+                            retryStatusMessage = null,
                             keyStatus = KeyStatus.Invalid(message),
                             analysisError = message,
+                            showLimitRecoveryActions = false,
                         )
                     }
                 } else {
                     _uiState.update {
                         it.copy(
                             isAnalyzing = false,
+                            retryStatusMessage = null,
                             analysisError = message,
+                            showLimitRecoveryActions = isLimitError,
                         )
                     }
                 }
@@ -466,9 +903,7 @@ class ClipperViewModel(
     }
 
     fun deleteHistoryItem(id: Long) {
-        viewModelScope.launch {
-            historyRepository.delete(id)
-        }
+        viewModelScope.launch { historyRepository.delete(id) }
     }
 
     fun clearAllHistory() {
@@ -590,7 +1025,11 @@ class ClipperViewModel(
             return ClipperViewModel(
                 apiKeyVault = container.apiKeyVault,
                 appPreferences = container.appPreferences,
-                geminiClient = container.geminiClient,
+                aiGateway = container.aiGateway,
+                rateLimiter = container.rateLimiter,
+                quotaGuard = container.quotaGuard,
+                cacheRepository = container.cacheRepository,
+                limitEventRepository = container.limitEventRepository,
                 historyRepository = container.historyRepository,
                 videoClipExporter = container.videoClipExporter,
             ) as T

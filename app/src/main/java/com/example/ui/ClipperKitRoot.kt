@@ -93,6 +93,7 @@ fun ClipperKitRoot(viewModel: ClipperViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val historyList by viewModel.historyList.collectAsStateWithLifecycle()
+    val limitEvents by viewModel.limitEvents.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(uiState.snackbarMessage) {
@@ -145,6 +146,7 @@ fun ClipperKitRoot(viewModel: ClipperViewModel) {
                             uiState = uiState,
                             themeMode = themeMode,
                             historyList = historyList,
+                            limitEvents = limitEvents,
                             viewModel = viewModel,
                         )
                     }
@@ -194,6 +196,7 @@ fun ClipperKitRoot(viewModel: ClipperViewModel) {
                         uiState = uiState,
                         themeMode = themeMode,
                         historyList = historyList,
+                        limitEvents = limitEvents,
                         viewModel = viewModel,
                     )
                 }
@@ -207,6 +210,7 @@ private fun CurrentTabContent(
     uiState: com.example.viewmodel.ClipperUiState,
     themeMode: com.example.ui.theme.ThemeMode,
     historyList: List<com.example.data.model.ClipAnalysisResult>,
+    limitEvents: List<com.example.data.model.LimitEvent>,
     viewModel: ClipperViewModel,
 ) {
     when (uiState.currentTab) {
@@ -215,7 +219,11 @@ private fun CurrentTabContent(
             onUrlChange = viewModel::updateYoutubeUrl,
             onStyleSelect = viewModel::selectStyle,
             onDurationChange = viewModel::updateTargetDuration,
-            onFindMoments = viewModel::findMoments,
+            onFindMoments = { viewModel.findMoments() },
+            onConfirmHardWarning = viewModel::confirmHardWarningAndSend,
+            onDismissHardWarning = viewModel::dismissHardWarningDialog,
+            onSwitchBackupKey = viewModel::switchToBackupKey,
+            onSwitchAlternateProvider = viewModel::switchToAlternateFreeProvider,
             onOpenKeySettings = { viewModel.selectTab(AppTab.SETTINGS) },
             onCutInStudio = viewModel::openMomentInStudio,
             onShowMessage = viewModel::showSnackbar,
@@ -241,11 +249,25 @@ private fun CurrentTabContent(
         AppTab.SETTINGS -> SettingsScreen(
             uiState = uiState,
             themeMode = themeMode,
+            limitEvents = limitEvents,
+            onSelectProvider = viewModel::selectProvider,
+            onSelectKeySlot = viewModel::selectKeySlot,
             onKeyDraftChange = viewModel::updateKeyDraft,
             onVerifySaveKey = viewModel::verifyAndSaveKey,
+            onTestConnection = viewModel::testConnectionLight,
             onRefreshModels = viewModel::refreshModels,
             onDeleteKey = viewModel::deleteStoredKey,
             onSelectModel = viewModel::selectModel,
+            onCustomModelDraftChange = viewModel::updateCustomModelDraft,
+            onApplyCustomModel = viewModel::applyCustomModelId,
+            onToggleFreeModelsOnly = viewModel::toggleFreeModelsOnly,
+            onBaseUrlDraftChange = viewModel::updateBaseUrlDraft,
+            onSaveBaseUrl = viewModel::saveProviderBaseUrl,
+            onDailyLimitChange = viewModel::updateDailyLimit,
+            onCooldownChange = viewModel::updateCooldownSeconds,
+            onResetQuota = viewModel::resetTodayQuota,
+            onClearCache = viewModel::clearResponseCache,
+            onClearLimitEvents = viewModel::clearLimitEvents,
             onSelectTheme = viewModel::setThemeMode,
         )
     }

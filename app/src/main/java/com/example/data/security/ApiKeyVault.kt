@@ -5,6 +5,9 @@ import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.example.data.model.AiProvider
+import com.example.data.model.KeySlot
+import com.example.data.model.KeySlotSummary
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -92,55 +95,142 @@ class ApiKeyVault(
     private val crypto: VaultCrypto = AndroidKeystoreVaultCrypto(),
 ) {
 
-    fun saveKey(rawKey: String, isVerified: Boolean) {
+    init {
+        migrateLegacySingleKeyIfPresent()
+    }
+
+    private fun migrateLegacySingleKeyIfPresent() {
+        val legacyIv = prefs.getString(LEGACY_PREF_IV, null)
+        val legacyCipher = prefs.getString(LEGACY_PREF_CIPHER, null)
+        if (legacyIv != null && legacyCipher != null && !hasKey(AiProvider.GEMINI, KeySlot.PRIMARY)) {
+            val legacyVerified = prefs.getBoolean(LEGACY_PREF_VERIFIED, false)
+            val legacyMasked = prefs.getString(LEGACY_PREF_MASKED, null)
+            prefs.edit()
+                .putString(ivKey(AiProvider.GEMINI, KeySlot.PRIMARY), legacyIv)
+                .putString(cipherKey(AiProvider.GEMINI, KeySlot.PRIMARY), legacyCipher)
+                .putBoolean(verifiedKey(AiProvider.GEMINI, KeySlot.PRIMARY), legacyVerified)
+                .putString(maskedKey(AiProvider.GEMINI, KeySlot.PRIMARY), legacyMasked)
+                .remove(LEGACY_PREF_IV)
+                .remove(LEGACY_PREF_CIPHER)
+                .remove(LEGACY_PREF_VERIFIED)
+                .remove(LEGACY_PREF_MASKED)
+                .apply()
+        }
+    }
+
+    fun saveKey(
+        rawKey: String,
+        isVerified: Boolean,
+        provider: AiProvider = AiProvider.GEMINI,
+        slot: KeySlot = KeySlot.PRIMARY,
+    ) {
         val cleaned = rawKey.trim()
         require(cleaned.isNotEmpty()) { "API key tidak boleh kosong" }
         val payload = crypto.encrypt(cleaned)
         prefs.edit()
-            .putString(PREF_IV, payload.ivBase64)
-            .putString(PREF_CIPHER, payload.cipherBase64)
-            .putBoolean(PREF_VERIFIED, isVerified)
-            .putString(PREF_MASKED_PREVIEW, maskKey(cleaned))
+            .putString(ivKey(provider, slot), payload.ivBase64)
+            .putString(cipherKey(provider, slot), payload.cipherBase64)
+            .putBoolean(verifiedKey(provider, slot), isVerified)
+            .putString(maskedKey(provider, slot), maskKey(cleaned))
             .apply()
     }
 
-    fun loadKey(): String? {
-        val iv = prefs.getString(PREF_IV, null) ?: return null
-        val cipher = prefs.getString(PREF_CIPHER, null) ?: return null
+    fun loadKey(
+        provider: AiProvider = AiProvider.GEMINI,
+        slot: KeySlot = KeySlot.PRIMARY,
+    ): String? {
+        val iv = prefs.getString(ivKey(provider, slot), null) ?: return null
+        val cipher = prefs.getString(cipherKey(provider, slot), null) ?: return null
         val decrypted = crypto.decrypt(EncryptedPayload(iv, cipher))
         if (decrypted.isNullOrBlank()) {
-            // Stored ciphertext can no longer be decrypted (e.g. keystore reset); wipe cleanly.
-            clearKey()
+            clearKey(provider, slot)
             return null
         }
         return decrypted
     }
 
-    fun hasKey(): Boolean =
-        prefs.contains(PREF_IV) && prefs.contains(PREF_CIPHER)
+    fun hasKey(
+        provider: AiProvider = AiProvider.GEMINI,
+        slot: KeySlot = KeySlot.PRIMARY,
+    ): Boolean = prefs.contains(ivKey(provider, slot)) && prefs.contains(cipherKey(provider, slot))
 
-    fun isVerified(): Boolean =
-        hasKey() && prefs.getBoolean(PREF_VERIFIED, false)
+    fun isVerified(
+        provider: AiProvider = AiProvider.GEMINI,
+        slot: KeySlot = KeySlot.PRIMARY,
+    ): Boolean = hasKey(provider, slot) && prefs.getBoolean(verifiedKey(provider, slot), false)
 
-    fun setVerified(verified: Boolean) {
-        if (!hasKey()) return
-        prefs.edit().putBoolean(PREF_VERIFIED, verified).apply()
+    fun setVerified(
+        verified: Boolean,
+        provider: AiProvider = AiProvider.GEMINI,
+        slot: KeySlot = KeySlot.PRIMARY,
+    ) {
+        if (!hasKey(provider, slot)) return
+        prefs.edit().putBoolean(verifiedKey(provider, slot), verified).apply()
     }
 
-    fun getMaskedPreview(): String? =
-        if (hasKey()) prefs.getString(PREF_MASKED_PREVIEW, null) else null
+    fun getMaskedPreview(
+        provider: AiProvider = AiProvider.GEMINI,
+        slot: KeySlot = KeySlot.PRIMARY,
+    ): String? = if (hasKey(provider, slot)) prefs.getString(maskedKey(provider, slot), null) else null
 
-    fun clearKey() {
-        prefs.edit().clear().apply()
-        crypto.deleteKey()
+    fun clearKey(
+        provider: AiProvider = AiProvider.GEMINI,
+        slot: KeySlot = KeySlot.PRIMARY,
+    ) {
+        prefs.edit()
+            .remove(ivKey(provider, slot))
+            .remove(cipherKey(provider, slot))
+            .remove(verifiedKey(provider, slot))
+            .remove(maskedKey(provider, slot))
+            .apply()
+
+        // Only remove the Keystore master key when no encrypted keys remain in any slot.
+        val anyRemaining = AiProvider.entries.any { p ->
+            KeySlot.entries.any { s -> hasKey(p, s) }
+        }
+        if (!anyRemaining) {
+            crypto.deleteKey()
+        }
     }
+
+    fun allSlotSummaries(): List<KeySlotSummary> =
+        AiProvider.entries.flatMap { provider ->
+            KeySlot.entries.map { slot ->
+                KeySlotSummary(
+                    provider = provider,
+                    slot = slot,
+                    hasKey = hasKey(provider, slot),
+                    maskedPreview = getMaskedPreview(provider, slot),
+                    isVerified = isVerified(provider, slot),
+                )
+            }
+        }
+
+    fun hasBackupKey(provider: AiProvider, activeSlot: KeySlot): Boolean =
+        hasKey(provider, activeSlot.other())
+
+    fun findAlternateFreeProvider(excludeProvider: AiProvider): Pair<AiProvider, KeySlot>? {
+        for (provider in AiProvider.entries) {
+            if (provider == excludeProvider || !provider.isFreeTier) continue
+            for (slot in KeySlot.entries) {
+                if (hasKey(provider, slot)) return provider to slot
+            }
+        }
+        return null
+    }
+
+    private fun prefix(provider: AiProvider, slot: KeySlot) = "slot_${provider.id}_${slot.id}"
+    private fun ivKey(provider: AiProvider, slot: KeySlot) = "${prefix(provider, slot)}_iv"
+    private fun cipherKey(provider: AiProvider, slot: KeySlot) = "${prefix(provider, slot)}_cipher"
+    private fun verifiedKey(provider: AiProvider, slot: KeySlot) = "${prefix(provider, slot)}_verified"
+    private fun maskedKey(provider: AiProvider, slot: KeySlot) = "${prefix(provider, slot)}_masked"
 
     companion object {
         const val PREFS_NAME = "clipperkit_secure_vault"
-        private const val PREF_IV = "key_iv"
-        private const val PREF_CIPHER = "key_cipher"
-        private const val PREF_VERIFIED = "key_verified"
-        private const val PREF_MASKED_PREVIEW = "key_masked"
+        private const val LEGACY_PREF_IV = "key_iv"
+        private const val LEGACY_PREF_CIPHER = "key_cipher"
+        private const val LEGACY_PREF_VERIFIED = "key_verified"
+        private const val LEGACY_PREF_MASKED = "key_masked"
 
         fun create(context: Context): ApiKeyVault {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -149,8 +239,8 @@ class ApiKeyVault(
 
         fun maskKey(raw: String): String {
             val clean = raw.trim()
-            if (clean.length <= 8) return "••••"
-            return "${clean.take(4)}••••${clean.takeLast(4)}"
+            if (clean.length <= 7) return "••••"
+            return "${clean.take(4)}...${clean.takeLast(3)}"
         }
     }
 }

@@ -46,6 +46,8 @@ data class GeminiModelInfo(
     val inputTokenLimit: Int,
     val outputTokenLimit: Int,
     val recommendedForVideo: Boolean,
+    val isFreeTier: Boolean = false,
+    val provider: AiProvider = AiProvider.GEMINI,
 )
 
 data class ClipMoment(
@@ -117,14 +119,39 @@ data class ClipAnalysisResult(
     val modelId: String,
     val moments: List<ClipMoment>,
     val createdAtMillis: Long = System.currentTimeMillis(),
+    val provider: AiProvider = AiProvider.GEMINI,
+    val keySlot: KeySlot = KeySlot.PRIMARY,
+    val fromCache: Boolean = false,
 )
 
 sealed class ClipperError(val userMessage: String) : Exception(userMessage) {
     class InvalidApiKey(detail: String = "API key Gemini tidak valid atau akses ditolak. Periksa kembali key kamu di tab Kunci.") :
         ClipperError(detail)
 
-    class QuotaExceeded(detail: String = "Kuota API Gemini habis atau batas permintaan tercapai. Tunggu sebentar atau ganti model / key.") :
+    class QuotaExceeded(detail: String = "Kuota API habis atau batas permintaan tercapai. Gunakan Key Cadangan atau pindah provider gratis.") :
         ClipperError(detail)
+
+    class RateLimitRpm(
+        val retryAfterSeconds: Int? = null,
+        detail: String = "Batas permintaan per menit (429 RPM) tercapai. Tunggu jeda singkat atau coba lagi.",
+    ) : ClipperError(detail)
+
+    class RateLimitRpd(
+        detail: String = "Kuota harian API habis (429 RPD). Retry dihentikan otomatis—ganti ke Key Cadangan atau pindah provider gratis.",
+    ) : ClipperError(detail)
+
+    class DailyGuardLocked(
+        detail: String = "Batas aman kuota harian aplikasi (100%) tercapai. Reset counter di Pengaturan atau naikkan batas harian.",
+    ) : ClipperError(detail)
+
+    class CooldownActive(
+        val remainingSeconds: Int,
+        detail: String = "Jeda rate limit masih aktif. Tunggu ${remainingSeconds}d lagi sebelum mengirim permintaan baru.",
+    ) : ClipperError(detail)
+
+    class InvalidBaseUrl(
+        detail: String = "Base URL provider tidak valid. Gunakan alamat https:// yang benar.",
+    ) : ClipperError(detail)
 
     class InvalidYoutubeUrl(detail: String = "Link YouTube tidak valid. Gunakan link publik seperti youtube.com/watch?v=... atau youtu.be/...") :
         ClipperError(detail)
@@ -132,7 +159,7 @@ sealed class ClipperError(val userMessage: String) : Exception(userMessage) {
     class NetworkDisconnected(detail: String = "Koneksi internet terputus atau waktu tunggu habis. Periksa jaringan kamu lalu coba lagi.") :
         ClipperError(detail)
 
-    class ModelUnavailable(detail: String = "Model yang dipilih tidak tersedia atau belum mendukung analisis video. Pilih model lain dari daftar API.") :
+    class ModelUnavailable(detail: String = "Model yang dipilih tidak tersedia atau belum mendukung permintaan ini. Pilih model lain dari daftar API.") :
         ClipperError(detail)
 
     class InvalidResponse(detail: String = "Respons AI belum sesuai format yang diharapkan. Coba lagi atau pilih model lain.") :
